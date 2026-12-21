@@ -183,6 +183,7 @@ DEFINE_ICEBERG_FIELD_ALIAS(engine_name, engine-name);
 DEFINE_ICEBERG_FIELD_ALIAS(engine_version, engine-version);
 DEFINE_ICEBERG_FIELD_ALIAS(iceberg_version, iceberg-version);
 DEFINE_ICEBERG_FIELD_ALIAS(field_id, field-id);
+DEFINE_ICEBERG_FIELD_ALIAS(iceberg_field_name, iceberg-field-name);
 DEFINE_ICEBERG_FIELD_ALIAS(last_sequence_number, last-sequence-number);
 DEFINE_ICEBERG_FIELD_ALIAS(metadata_file, metadata-file);
 DEFINE_ICEBERG_FIELD_ALIAS(metadata_log, metadata-log);

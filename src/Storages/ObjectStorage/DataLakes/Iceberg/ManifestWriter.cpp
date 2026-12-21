@@ -19,9 +19,13 @@
 #include <Common/Exception.h>
 #include <Common/assert_cast.h>
 #include <Common/FieldVisitorConvertToNumber.h>
+#include <Common/StringUtils.h>
+#include <Common/UTF8Helpers.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/isValidUTF8.h>
 
 #include <cmath>
+#include <fmt/format.h>
 
 #include <Compiler.hh>
 #include <DataFile.hh>
@@ -304,6 +308,32 @@ std::vector<std::pair<size_t, Field>> filterWritableStatistics(
 
 }
 
+/// Follow Iceberg's `AvroSchemaUtil.makeCompatibleName` escaping with Avro's ASCII name alphabet.
+static String getAvroPartitionFieldName(std::string_view name)
+{
+    String result;
+    if (name.empty() || isNumericASCII(name.front()))
+        result += '_';
+
+    while (!name.empty())
+    {
+        if (isWordCharASCII(name.front()))
+        {
+            result += name.front();
+            name.remove_prefix(1);
+            continue;
+        }
+
+        const size_t length = std::min(UTF8::seqLength(static_cast<UInt8>(name.front())), name.size());
+        const auto code_point = UTF8::convertUTF8ToCodePoint(name.data(), length);
+        if (!code_point)
+            throw Exception(ErrorCodes::INCORRECT_DATA, "Iceberg partition field name is not valid UTF-8");
+        result += fmt::format("_x{:X}", *code_point);
+        name.remove_prefix(length);
+    }
+    return result;
+}
+
 static void extendSchemaForPartitions(
     String & schema,
     const std::vector<String> & partition_columns,
@@ -326,6 +356,8 @@ static void extendSchemaForPartitions(
         }
     }
 
+    /// Reserve literal names first so escaping `a-b` cannot take the name of a field called `a_x2Db`.
+    UnorderedSetWithMemoryTracking<String> used_names(partition_columns.begin(), partition_columns.end());
     Poco::JSON::Array::Ptr partition_fields = new Poco::JSON::Array;
     for (size_t i = 0; i < partition_columns.size(); ++i)
     {
@@ -335,7 +367,14 @@ static void extendSchemaForPartitions(
 
         Poco::JSON::Object::Ptr field = new Poco::JSON::Object;
         field->set(Iceberg::f_field_id, field_id);
-        field->set(Iceberg::f_name, partition_columns[i]);
+        String avro_name = getAvroPartitionFieldName(partition_columns[i]);
+        if (avro_name != partition_columns[i])
+        {
+            while (!used_names.insert(avro_name).second)
+                avro_name += '_';
+            field->set(Iceberg::f_iceberg_field_name, partition_columns[i]);
+        }
+        field->set(Iceberg::f_name, avro_name);
         field->set(Iceberg::f_type, Iceberg::getAvroType(partition_types[i], field_id));
         partition_fields->add(field);
     }
@@ -557,16 +596,10 @@ void ManifestEntry::serialize(avro::GenericRecord & record, const Manifest & man
 
     const Row & partition_values = partition_value;
     avro::GenericRecord & partition_record = data_file.field("partition").value<avro::GenericRecord>();
+    /// `extendSchemaForPartitions` emits fields in spec order, with Avro names that may differ from the spec.
     for (size_t i = 0; i < partition_columns.size(); ++i)
     {
-        size_t field_index = 0;
-        if (!partition_record.schema()->nameIndex(partition_columns[i], field_index))
-            throw Exception(
-                ErrorCodes::LOGICAL_ERROR,
-                "Partition field {} not found in manifest schema",
-                partition_columns[i]);
-
-        const avro::NodePtr & field_schema = partition_record.schema()->leafAt(static_cast<UInt32>(field_index));
+        const avro::NodePtr & field_schema = partition_record.schema()->leafAt(static_cast<int>(i));
 
         /// Build the Avro datum holding the partition value; throws on an unsupported type.
         auto make_value_datum = [&](const avro::NodePtr & value_schema) -> avro::GenericDatum
@@ -653,7 +686,7 @@ void ManifestEntry::serialize(avro::GenericRecord & record, const Manifest & man
                 union_field.selectBranch(1);
                 union_field.datum() = make_value_datum(union_schema->leafAt(1));
             }
-            partition_record.field(partition_columns[i]) = avro::GenericDatum(union_schema, union_field);
+            partition_record.fieldAt(i) = avro::GenericDatum(union_schema, union_field);
         }
         else
         {
@@ -662,7 +695,7 @@ void ManifestEntry::serialize(avro::GenericRecord & record, const Manifest & man
                     ErrorCodes::LOGICAL_ERROR,
                     "Got NULL partition value for non-nullable partition column {}",
                     partition_columns[i]);
-            partition_record.field(partition_columns[i]) = make_value_datum(field_schema);
+            partition_record.fieldAt(i) = make_value_datum(field_schema);
         }
     }
 }
